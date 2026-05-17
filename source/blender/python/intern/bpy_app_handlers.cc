@@ -76,6 +76,7 @@ static PyStructSequence_Field app_cb_info_fields[] = {
     {"redo_post", "on loading a redo step (after)"},
     {"depsgraph_update_pre", "on depsgraph update (pre)"},
     {"depsgraph_update_post", "on depsgraph update (post)"},
+    {"mesh_topology_update_post", "on mesh topology update after edit mesh flush"},
     {"version_update", "on ending the versioning code"},
     {"load_factory_preferences_post", "on loading factory preferences (after)"},
     {"load_factory_startup_post", "on loading factory startup (after)"},

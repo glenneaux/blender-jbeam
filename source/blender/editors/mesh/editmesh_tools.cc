@@ -7,6 +7,7 @@
  */
 
 #include <cstddef>
+#include <cstdint>
 #include <fmt/format.h>
 
 #include "MEM_guardedalloc.h"
@@ -425,6 +426,110 @@ enum {
   MESH_DELETE_ONLY_FACE = 4,
 };
 
+static constexpr const char *BEAMNG_PROXY_NODE_ATTR = "beamng_node_is_proxy";
+
+static int edbm_beamng_proxy_attr_offset(const CustomData *vert_data, eCustomDataType *r_type)
+{
+  const eCustomDataType types[] = {CD_PROP_BOOL, CD_PROP_INT32, CD_PROP_INT8};
+  for (const eCustomDataType type : types) {
+    const int offset = CustomData_get_offset_named(vert_data, type, BEAMNG_PROXY_NODE_ATTR);
+    if (offset != -1) {
+      *r_type = type;
+      return offset;
+    }
+  }
+  *r_type = CD_PROP_BOOL;
+  return -1;
+}
+
+static bool edbm_beamng_proxy_vert_is_locked(BMVert *vert,
+                                             const int proxy_offset,
+                                             const eCustomDataType proxy_type)
+{
+  if (proxy_offset == -1) {
+    return false;
+  }
+  const void *value = BM_ELEM_CD_GET_VOID_P(vert, proxy_offset);
+  if (value == nullptr) {
+    return false;
+  }
+  if (proxy_type == CD_PROP_INT32) {
+    return *static_cast<const int *>(value) != 0;
+  }
+  if (proxy_type == CD_PROP_INT8) {
+    return *static_cast<const int8_t *>(value) != 0;
+  }
+  return *static_cast<const bool *>(value);
+}
+
+static bool edbm_beamng_face_has_locked_proxy(BMFace *face,
+                                              const int proxy_offset,
+                                              const eCustomDataType proxy_type)
+{
+  BMLoop *loop = BM_FACE_FIRST_LOOP(face);
+  const BMLoop *loop_first = loop;
+  do {
+    if (edbm_beamng_proxy_vert_is_locked(loop->v, proxy_offset, proxy_type)) {
+      return true;
+    }
+  } while ((loop = loop->next) != loop_first);
+  return false;
+}
+
+static int edbm_beamng_protect_proxy_delete_input(BMEditMesh *em, const int delete_type)
+{
+  eCustomDataType proxy_type;
+  const int proxy_offset = edbm_beamng_proxy_attr_offset(&em->bm->vdata, &proxy_type);
+  if (proxy_offset == -1) {
+    return 0;
+  }
+
+  int protected_count = 0;
+  BMVert *vert;
+  BMEdge *edge;
+  BMFace *face;
+  BMIter iter;
+
+  BM_ITER_MESH (vert, &iter, em->bm, BM_VERTS_OF_MESH) {
+    if (BM_elem_flag_test(vert, BM_ELEM_SELECT) &&
+        edbm_beamng_proxy_vert_is_locked(vert, proxy_offset, proxy_type))
+    {
+      BM_vert_select_set(em->bm, vert, false);
+      protected_count++;
+    }
+  }
+
+  if (delete_type == MESH_DELETE_EDGE || delete_type == MESH_DELETE_EDGE_FACE) {
+    BM_ITER_MESH (edge, &iter, em->bm, BM_EDGES_OF_MESH) {
+      if (BM_elem_flag_test(edge, BM_ELEM_SELECT) &&
+          (edbm_beamng_proxy_vert_is_locked(edge->v1, proxy_offset, proxy_type) ||
+           edbm_beamng_proxy_vert_is_locked(edge->v2, proxy_offset, proxy_type)))
+      {
+        BM_edge_select_set(em->bm, edge, false);
+        protected_count++;
+      }
+    }
+  }
+
+  if (delete_type == MESH_DELETE_FACE || delete_type == MESH_DELETE_EDGE_FACE ||
+      delete_type == MESH_DELETE_ONLY_FACE)
+  {
+    BM_ITER_MESH (face, &iter, em->bm, BM_FACES_OF_MESH) {
+      if (BM_elem_flag_test(face, BM_ELEM_SELECT) &&
+          edbm_beamng_face_has_locked_proxy(face, proxy_offset, proxy_type))
+      {
+        BM_face_select_set(em->bm, face, false);
+        protected_count++;
+      }
+    }
+  }
+
+  if (protected_count) {
+    EDBM_selectmode_flush(em);
+  }
+  return protected_count;
+}
+
 static void edbm_report_delete_info(ReportList *reports,
                                     const int totelem_old[3],
                                     const int totelem_new[3])
@@ -449,6 +554,13 @@ static int edbm_delete_exec(bContext *C, wmOperator *op)
   for (Object *obedit : objects) {
     BMEditMesh *em = BKE_editmesh_from_object(obedit);
     const int type = RNA_enum_get(op->ptr, "type");
+    const int protected_count = edbm_beamng_protect_proxy_delete_input(em, type);
+    if (protected_count) {
+      BKE_reportf(op->reports,
+                  RPT_WARNING,
+                  "Protected %d BeamNG proxy topology element(s) from delete",
+                  protected_count);
+    }
 
     switch (type) {
       case MESH_DELETE_VERT: /* Erase Vertices */

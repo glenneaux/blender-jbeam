@@ -114,7 +114,71 @@ struct TransformProperties {
 
 #define TRANSFORM_MEDIAN_ARRAY_LEN (sizeof(TransformMedian) / sizeof(float))
 
+static constexpr const char *BEAMNG_NODE_UID_ATTR = "beamng_node_uid";
+static constexpr const char *BEAMNG_EDGE_UID_ATTR = "beamng_edge_uid";
+static constexpr const char *BEAMNG_FACE_UID_ATTR = "beamng_face_uid";
+
 static TransformProperties *v3d_transform_props_ensure(View3D *v3d);
+
+static const MStringProperty *v3d_beamng_guid_for_single_selected_elem(BMesh *bm,
+                                                                       const char iter_type,
+                                                                       CustomData *data,
+                                                                       const char *attribute_name)
+{
+  const int guid_offset = CustomData_get_offset_named(data, CD_PROP_STRING, attribute_name);
+  if (guid_offset == -1) {
+    return nullptr;
+  }
+
+  BMIter iter;
+  BMElem *elem;
+  const MStringProperty *selected_guid = nullptr;
+  elem = static_cast<BMElem *>(BM_iter_new(&iter, bm, iter_type, nullptr));
+  for (; elem; elem = static_cast<BMElem *>(BM_iter_step(&iter))) {
+    if (!BM_elem_flag_test(elem, BM_ELEM_SELECT)) {
+      continue;
+    }
+    if (selected_guid != nullptr) {
+      return nullptr;
+    }
+    selected_guid = static_cast<const MStringProperty *>(BM_ELEM_CD_GET_VOID_P(elem, guid_offset));
+  }
+
+  if (selected_guid == nullptr || selected_guid->s_len <= 0) {
+    return nullptr;
+  }
+  return selected_guid;
+}
+
+static bool v3d_beamng_selected_mesh_guid_get(BMesh *bm, char *r_label, size_t label_size)
+{
+  const MStringProperty *guid = nullptr;
+  const char *domain = nullptr;
+
+  if (bm->totvertsel == 1) {
+    guid = v3d_beamng_guid_for_single_selected_elem(
+        bm, BM_VERTS_OF_MESH, &bm->vdata, BEAMNG_NODE_UID_ATTR);
+    domain = IFACE_("Vertex GUID:");
+  }
+  else if (bm->totedgesel == 1) {
+    guid = v3d_beamng_guid_for_single_selected_elem(
+        bm, BM_EDGES_OF_MESH, &bm->edata, BEAMNG_EDGE_UID_ATTR);
+    domain = IFACE_("Edge GUID:");
+  }
+  else if (bm->totfacesel == 1) {
+    guid = v3d_beamng_guid_for_single_selected_elem(
+        bm, BM_FACES_OF_MESH, &bm->pdata, BEAMNG_FACE_UID_ATTR);
+    domain = IFACE_("Face GUID:");
+  }
+
+  if (guid == nullptr || domain == nullptr) {
+    return false;
+  }
+
+  const int guid_len = std::min<int>(guid->s_len, sizeof(guid->s));
+  BLI_snprintf(r_label, label_size, "%s %.*s", domain, guid_len, guid->s);
+  return label_size > 0 && r_label[0] != '\0';
+}
 
 /* -------------------------------------------------------------------- */
 /** \name Edit Mesh Partial Updates
@@ -524,6 +588,28 @@ static void v3d_editvertex_buts(uiLayout *layout, View3D *v3d, Object *ob, float
     memcpy(&tfp->ve_median, &median_basis, sizeof(tfp->ve_median));
 
     UI_block_align_begin(block);
+    if (ob->type == OB_MESH) {
+      Mesh *mesh = static_cast<Mesh *>(ob->data);
+      BMEditMesh *em = mesh->runtime->edit_mesh.get();
+      if (em != nullptr) {
+        char guid_label[96];
+        if (v3d_beamng_selected_mesh_guid_get(em->bm, guid_label, sizeof(guid_label))) {
+          uiDefBut(block,
+                   UI_BTYPE_LABEL,
+                   0,
+                   guid_label,
+                   0,
+                   yi -= buth,
+                   butw,
+                   buth,
+                   nullptr,
+                   0,
+                   0,
+                   "");
+        }
+      }
+    }
+
     if (tot == 1) {
       if (totcurvedata) {
         /* Curve */

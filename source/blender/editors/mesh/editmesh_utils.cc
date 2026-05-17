@@ -8,8 +8,13 @@
 
 #include "MEM_guardedalloc.h"
 
+#include <cstring>
+#include <string>
+#include <unordered_set>
+
 #include "DNA_key_types.h"
 #include "DNA_mesh_types.h"
+#include "DNA_meshdata_types.h"
 #include "DNA_object_types.h"
 
 #include "BLI_array.hh"
@@ -17,11 +22,14 @@
 #include "BLI_listbase.h"
 #include "BLI_math_matrix.h"
 #include "BLI_math_vector.h"
+#include "BLI_uuid.h"
 
+#include "BKE_callbacks.hh"
 #include "BKE_context.hh"
 #include "BKE_customdata.hh"
 #include "BKE_editmesh.hh"
 #include "BKE_editmesh_bvh.hh"
+#include "BKE_global.hh"
 #include "BKE_layer.hh"
 #include "BKE_mesh.hh"
 #include "BKE_mesh_mapping.hh"
@@ -41,6 +49,100 @@
 #include "mesh_intern.hh" /* own include */
 
 using blender::Vector;
+
+static constexpr const char *BEAMNG_NODE_UID_ATTR = "beamng_node_uid";
+static constexpr const char *BEAMNG_EDGE_UID_ATTR = "beamng_edge_uid";
+static constexpr const char *BEAMNG_FACE_UID_ATTR = "beamng_face_uid";
+
+static int edbm_beamng_guid_layer_offset(BMesh *bm, CustomData *data, const char *name)
+{
+  while (CustomData_get_offset_named(data, CD_PROP_INT32, name) != -1) {
+    BM_data_layer_free_named(bm, data, name);
+  }
+
+  int offset = CustomData_get_offset_named(data, CD_PROP_STRING, name);
+  if (offset == -1) {
+    BM_data_layer_add_named(bm, data, CD_PROP_STRING, name);
+    offset = CustomData_get_offset_named(data, CD_PROP_STRING, name);
+  }
+  return offset;
+}
+
+static std::string edbm_beamng_guid_string_generate()
+{
+  char buffer[UUID_STRING_SIZE];
+  BLI_uuid_format(buffer, BLI_uuid_generate_random());
+  return std::string(buffer);
+}
+
+static std::string edbm_beamng_guid_string_get(BMElem *elem, const int offset)
+{
+  const MStringProperty *value = static_cast<const MStringProperty *>(
+      BM_ELEM_CD_GET_VOID_P(elem, offset));
+  if (value == nullptr || value->s_len <= 0) {
+    return "";
+  }
+  const int len = std::min<int>(value->s_len, sizeof(value->s));
+  return std::string(value->s, len);
+}
+
+static bool edbm_beamng_guid_string_is_valid(const std::string &value)
+{
+  if (value.size() != UUID_STRING_SIZE - 1) {
+    return false;
+  }
+  bUUID uuid;
+  return BLI_uuid_parse_string(&uuid, value.c_str()) && !BLI_uuid_is_nil(uuid);
+}
+
+static void edbm_beamng_guid_string_set(BMElem *elem, const int offset, const std::string &guid)
+{
+  MStringProperty *value = static_cast<MStringProperty *>(BM_ELEM_CD_GET_VOID_P(elem, offset));
+  if (value == nullptr) {
+    return;
+  }
+  std::memset(value->s, 0, sizeof(value->s));
+  const int len = std::min<int>(guid.size(), sizeof(value->s));
+  std::memcpy(value->s, guid.data(), len);
+  value->s_len = char(len);
+}
+
+static void edbm_beamng_assign_missing_guids_for_domain(BMesh *bm,
+                                                        const char iter_type,
+                                                        const int offset)
+{
+  if (offset == -1) {
+    return;
+  }
+
+  std::unordered_set<std::string> seen;
+  BMIter iter;
+  BMElem *elem;
+  elem = static_cast<BMElem *>(BM_iter_new(&iter, bm, iter_type, nullptr));
+  for (; elem; elem = static_cast<BMElem *>(BM_iter_step(&iter))) {
+    std::string guid = edbm_beamng_guid_string_get(elem, offset);
+    if (edbm_beamng_guid_string_is_valid(guid) && seen.find(guid) == seen.end()) {
+      seen.insert(guid);
+      continue;
+    }
+    do {
+      guid = edbm_beamng_guid_string_generate();
+    } while (seen.find(guid) != seen.end());
+    edbm_beamng_guid_string_set(elem, offset, guid);
+    seen.insert(guid);
+  }
+}
+
+static void edbm_beamng_ensure_topology_guids(BMesh *bm)
+{
+  const int node_offset = edbm_beamng_guid_layer_offset(bm, &bm->vdata, BEAMNG_NODE_UID_ATTR);
+  const int edge_offset = edbm_beamng_guid_layer_offset(bm, &bm->edata, BEAMNG_EDGE_UID_ATTR);
+  const int face_offset = edbm_beamng_guid_layer_offset(bm, &bm->pdata, BEAMNG_FACE_UID_ATTR);
+
+  edbm_beamng_assign_missing_guids_for_domain(bm, BM_VERTS_OF_MESH, node_offset);
+  edbm_beamng_assign_missing_guids_for_domain(bm, BM_EDGES_OF_MESH, edge_offset);
+  edbm_beamng_assign_missing_guids_for_domain(bm, BM_FACES_OF_MESH, face_offset);
+}
 
 /* -------------------------------------------------------------------- */
 /** \name Redo API
@@ -1685,6 +1787,10 @@ void EDBM_update(Mesh *mesh, const EDBMUpdate_Params *params)
     BM_lnorspace_invalidate(em->bm, false);
     em->bm->spacearr_dirty &= ~BM_SPACEARR_BMO_SET;
   }
+
+  edbm_beamng_ensure_topology_guids(em->bm);
+
+  BKE_callback_exec_id(G_MAIN, &mesh->id, BKE_CB_EVT_MESH_TOPOLOGY_UPDATE_POST);
 
 #ifndef NDEBUG
   {

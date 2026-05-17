@@ -175,6 +175,8 @@ static void rna_Mesh_update(Mesh *mesh,
     mesh->runtime->loose_edges_cache.tag_dirty();
   }
 
+  blender::bke::mesh_ensure_topology_guids(*mesh);
+
   /* Default state is not to have tessface's so make sure this is the case. */
   BKE_mesh_tessface_clear(mesh);
 

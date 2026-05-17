@@ -6,7 +6,10 @@
  * \ingroup bke
  */
 
+#include <cstring>
 #include <optional>
+#include <string>
+#include <unordered_set>
 
 #include "MEM_guardedalloc.h"
 
@@ -39,6 +42,7 @@
 #include "BLI_task.hh"
 #include "BLI_time.h"
 #include "BLI_utildefines.h"
+#include "BLI_uuid.h"
 #include "BLI_vector.hh"
 #include "BLI_virtual_array.hh"
 
@@ -81,6 +85,98 @@ using blender::VArray;
 using blender::Vector;
 
 static void mesh_tessface_clear_intern(Mesh *mesh, int free_customdata);
+
+static constexpr const char *BEAMNG_NODE_UID_ATTR = "beamng_node_uid";
+static constexpr const char *BEAMNG_EDGE_UID_ATTR = "beamng_edge_uid";
+static constexpr const char *BEAMNG_FACE_UID_ATTR = "beamng_face_uid";
+
+static int mesh_beamng_guid_layer_index(CustomData *data, const int totelem, const char *name)
+{
+  while (CustomData_get_named_layer_index(data, CD_PROP_INT32, name) != -1) {
+    CustomData_free_layer_named(data, name, totelem);
+  }
+
+  int index = CustomData_get_named_layer_index(data, CD_PROP_STRING, name);
+  if (index == -1) {
+    CustomData_add_layer_named(data, CD_PROP_STRING, CD_SET_DEFAULT, totelem, name);
+    index = CustomData_get_named_layer_index(data, CD_PROP_STRING, name);
+  }
+  return index;
+}
+
+static std::string mesh_beamng_guid_string_generate()
+{
+  char buffer[UUID_STRING_SIZE];
+  BLI_uuid_format(buffer, BLI_uuid_generate_random());
+  return std::string(buffer);
+}
+
+static std::string mesh_beamng_guid_string_get(const MStringProperty &value)
+{
+  if (value.s_len <= 0) {
+    return "";
+  }
+  const int len = std::min<int>(value.s_len, sizeof(value.s));
+  return std::string(value.s, len);
+}
+
+static bool mesh_beamng_guid_string_is_valid(const std::string &value)
+{
+  if (value.size() != UUID_STRING_SIZE - 1) {
+    return false;
+  }
+  bUUID uuid;
+  return BLI_uuid_parse_string(&uuid, value.c_str()) && !BLI_uuid_is_nil(uuid);
+}
+
+static void mesh_beamng_guid_string_set(MStringProperty &value, const std::string &guid)
+{
+  memset(value.s, 0, sizeof(value.s));
+  const int len = std::min<int>(guid.size(), sizeof(value.s));
+  memcpy(value.s, guid.data(), len);
+  value.s_len = char(len);
+}
+
+static void mesh_beamng_assign_missing_guids_for_domain(CustomData *data,
+                                                        const int totelem,
+                                                        const char *name)
+{
+  if (totelem <= 0) {
+    return;
+  }
+  if (mesh_beamng_guid_layer_index(data, totelem, name) == -1) {
+    return;
+  }
+  MStringProperty *values = static_cast<MStringProperty *>(
+      CustomData_get_layer_named_for_write(data, CD_PROP_STRING, name, totelem));
+  if (values == nullptr) {
+    return;
+  }
+
+  std::unordered_set<std::string> seen;
+  for (int i = 0; i < totelem; i++) {
+    std::string guid = mesh_beamng_guid_string_get(values[i]);
+    if (mesh_beamng_guid_string_is_valid(guid) && seen.find(guid) == seen.end()) {
+      seen.insert(guid);
+      continue;
+    }
+    do {
+      guid = mesh_beamng_guid_string_generate();
+    } while (seen.find(guid) != seen.end());
+    mesh_beamng_guid_string_set(values[i], guid);
+    seen.insert(guid);
+  }
+}
+
+void blender::bke::mesh_ensure_topology_guids(Mesh &mesh)
+{
+  mesh_beamng_assign_missing_guids_for_domain(
+      &mesh.vert_data, mesh.verts_num, BEAMNG_NODE_UID_ATTR);
+  mesh_beamng_assign_missing_guids_for_domain(
+      &mesh.edge_data, mesh.edges_num, BEAMNG_EDGE_UID_ATTR);
+  mesh_beamng_assign_missing_guids_for_domain(
+      &mesh.face_data, mesh.faces_num, BEAMNG_FACE_UID_ATTR);
+}
 
 static void mesh_init_data(ID *id)
 {
@@ -375,6 +471,8 @@ static void mesh_blend_read_data(BlendDataReader *reader, ID *id)
   if (mesh->mselect == nullptr) {
     mesh->totselect = 0;
   }
+
+  blender::bke::mesh_ensure_topology_guids(*mesh);
 
   if (BLO_read_requires_endian_switch(reader) && mesh->tface) {
     TFace *tf = mesh->tface;

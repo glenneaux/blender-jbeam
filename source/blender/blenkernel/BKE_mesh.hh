@@ -329,6 +329,14 @@ void mesh_flip_faces(Mesh &mesh, const IndexMask &selection);
 
 void mesh_ensure_required_data_layers(Mesh &mesh);
 
+/**
+ * Ensure persistent GUID string attributes exist on mesh vertices, edges, and faces.
+ *
+ * This BeamNG authoring fork uses these GUIDs as stable topology identity for loaded files,
+ * importers, Python mesh creation, and edit-mode tools.
+ */
+void mesh_ensure_topology_guids(Mesh &mesh);
+
 /** Set mesh vertex normals to known-correct values, avoiding future lazy computation. */
 void mesh_vert_normals_assign(Mesh &mesh, Span<float3> vert_normals);
 

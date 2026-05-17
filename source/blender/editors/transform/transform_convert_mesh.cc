@@ -8,6 +8,8 @@
 
 #include "DNA_mesh_types.h"
 
+#include <cstdint>
+
 #include "MEM_guardedalloc.h"
 
 #include "BLI_alloca.h"
@@ -22,6 +24,7 @@
 
 #include "BKE_context.hh"
 #include "BKE_crazyspace.hh"
+#include "BKE_customdata.hh"
 #include "BKE_editmesh.hh"
 #include "BKE_mesh.hh"
 #include "BKE_modifier.hh"
@@ -39,6 +42,42 @@
 #include "transform_convert.hh"
 
 using namespace blender;
+
+static constexpr const char *BEAMNG_PROXY_NODE_ATTR = "beamng_node_is_proxy";
+
+static int beamng_proxy_attr_offset(const CustomData *vert_data, eCustomDataType *r_type)
+{
+  const eCustomDataType types[] = {CD_PROP_BOOL, CD_PROP_INT32, CD_PROP_INT8};
+  for (const eCustomDataType type : types) {
+    const int offset = CustomData_get_offset_named(vert_data, type, BEAMNG_PROXY_NODE_ATTR);
+    if (offset != -1) {
+      *r_type = type;
+      return offset;
+    }
+  }
+  *r_type = CD_PROP_BOOL;
+  return -1;
+}
+
+static bool beamng_proxy_vert_is_locked(BMVert *vert,
+                                        const int proxy_offset,
+                                        const eCustomDataType proxy_type)
+{
+  if (proxy_offset == -1) {
+    return false;
+  }
+  const void *value = BM_ELEM_CD_GET_VOID_P(vert, proxy_offset);
+  if (value == nullptr) {
+    return false;
+  }
+  if (proxy_type == CD_PROP_INT32) {
+    return *static_cast<const int *>(value) != 0;
+  }
+  if (proxy_type == CD_PROP_INT8) {
+    return *static_cast<const int8_t *>(value) != 0;
+  }
+  return *static_cast<const bool *>(value);
+}
 
 /* -------------------------------------------------------------------- */
 /** \name Container TransCustomData Creation
@@ -1505,6 +1544,8 @@ static void createTransEditVerts(bContext * /*C*/, TransInfo *t)
     BMesh *bm = em->bm;
     BMVert *eve;
     BMIter iter;
+    eCustomDataType beamng_proxy_type;
+    const int beamng_proxy_offset = beamng_proxy_attr_offset(&bm->vdata, &beamng_proxy_type);
     float mtx[3][3], smtx[3][3];
     int a;
     const int prop_mode = (t->flag & T_PROP_EDIT) ? (t->flag & T_PROP_EDIT_ALL) : 0;
@@ -1536,13 +1577,24 @@ static void createTransEditVerts(bContext * /*C*/, TransInfo *t)
     int data_len = 0;
     if (prop_mode) {
       BM_ITER_MESH (eve, &iter, bm, BM_VERTS_OF_MESH) {
-        if (!BM_elem_flag_test(eve, BM_ELEM_HIDDEN)) {
+        if (!BM_elem_flag_test(eve, BM_ELEM_HIDDEN) &&
+            !beamng_proxy_vert_is_locked(eve, beamng_proxy_offset, beamng_proxy_type))
+        {
           data_len++;
         }
       }
     }
     else {
       data_len = bm->totvertsel;
+      if (beamng_proxy_offset != -1) {
+        BM_ITER_MESH (eve, &iter, bm, BM_VERTS_OF_MESH) {
+          if (BM_elem_flag_test(eve, BM_ELEM_SELECT) &&
+              beamng_proxy_vert_is_locked(eve, beamng_proxy_offset, beamng_proxy_type))
+          {
+            data_len--;
+          }
+        }
+      }
     }
 
     if (data_len == 0) {
@@ -1609,7 +1661,9 @@ static void createTransEditVerts(bContext * /*C*/, TransInfo *t)
             MEM_callocN(mirror_data.mirror_elem_len * sizeof(*tc->data_mirror), __func__));
 
         BM_ITER_MESH_INDEX (eve, &iter, bm, BM_VERTS_OF_MESH, a) {
-          if (prop_mode || BM_elem_flag_test(eve, BM_ELEM_SELECT)) {
+          if ((prop_mode || BM_elem_flag_test(eve, BM_ELEM_SELECT)) &&
+              !beamng_proxy_vert_is_locked(eve, beamng_proxy_offset, beamng_proxy_type))
+          {
             if (mirror_data.vert_map[a].index != -1) {
               data_len--;
             }
@@ -1639,6 +1693,9 @@ static void createTransEditVerts(bContext * /*C*/, TransInfo *t)
     TransDataMirror *td_mirror = tc->data_mirror;
     BM_ITER_MESH_INDEX (eve, &iter, bm, BM_VERTS_OF_MESH, a) {
       if (BM_elem_flag_test(eve, BM_ELEM_HIDDEN)) {
+        continue;
+      }
+      if (beamng_proxy_vert_is_locked(eve, beamng_proxy_offset, beamng_proxy_type)) {
         continue;
       }
 
