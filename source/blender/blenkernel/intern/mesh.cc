@@ -168,6 +168,33 @@ static void mesh_beamng_assign_missing_guids_for_domain(CustomData *data,
   }
 }
 
+static void mesh_beamng_regenerate_guids_for_domain(CustomData *data,
+                                                    const int totelem,
+                                                    const char *name)
+{
+  if (totelem <= 0) {
+    return;
+  }
+  if (mesh_beamng_guid_layer_index(data, totelem, name) == -1) {
+    return;
+  }
+  MStringProperty *values = static_cast<MStringProperty *>(
+      CustomData_get_layer_named_for_write(data, CD_PROP_STRING, name, totelem));
+  if (values == nullptr) {
+    return;
+  }
+
+  std::unordered_set<std::string> seen;
+  for (int i = 0; i < totelem; i++) {
+    std::string guid;
+    do {
+      guid = mesh_beamng_guid_string_generate();
+    } while (seen.find(guid) != seen.end());
+    mesh_beamng_guid_string_set(values[i], guid);
+    seen.insert(guid);
+  }
+}
+
 void blender::bke::mesh_ensure_topology_guids(Mesh &mesh)
 {
   mesh_beamng_assign_missing_guids_for_domain(
@@ -175,6 +202,16 @@ void blender::bke::mesh_ensure_topology_guids(Mesh &mesh)
   mesh_beamng_assign_missing_guids_for_domain(
       &mesh.edge_data, mesh.edges_num, BEAMNG_EDGE_UID_ATTR);
   mesh_beamng_assign_missing_guids_for_domain(
+      &mesh.face_data, mesh.faces_num, BEAMNG_FACE_UID_ATTR);
+}
+
+void blender::bke::mesh_regenerate_topology_guids(Mesh &mesh)
+{
+  mesh_beamng_regenerate_guids_for_domain(
+      &mesh.vert_data, mesh.verts_num, BEAMNG_NODE_UID_ATTR);
+  mesh_beamng_regenerate_guids_for_domain(
+      &mesh.edge_data, mesh.edges_num, BEAMNG_EDGE_UID_ATTR);
+  mesh_beamng_regenerate_guids_for_domain(
       &mesh.face_data, mesh.faces_num, BEAMNG_FACE_UID_ATTR);
 }
 
@@ -297,6 +334,17 @@ static void mesh_copy_data(Main *bmain,
                        &mesh_dst->id,
                        reinterpret_cast<ID **>(&mesh_dst->key),
                        flag);
+  }
+
+  const bool source_is_real_main_mesh = (mesh_src->id.tag & LIB_TAG_NO_MAIN) == 0;
+  const bool copy_is_temporary_or_evaluated = (flag & (LIB_ID_CREATE_NO_MAIN |
+                                                       LIB_ID_CREATE_LOCALIZE |
+                                                       LIB_ID_COPY_SET_COPIED_ON_WRITE)) != 0;
+  if (source_is_real_main_mesh && !copy_is_temporary_or_evaluated) {
+    /* A real independent mesh copy must not carry the source mesh's element identity. Linked
+     * duplicate objects intentionally share one mesh datablock, so this only handles true mesh
+     * datablock copies such as copy/paste, duplicate-data, and make-single-user. */
+    blender::bke::mesh_regenerate_topology_guids(*mesh_dst);
   }
 }
 

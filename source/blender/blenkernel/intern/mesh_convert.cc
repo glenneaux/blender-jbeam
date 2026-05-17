@@ -1104,6 +1104,11 @@ void BKE_mesh_nomain_to_mesh(Mesh *mesh_src, Mesh *mesh_dst, Object *ob)
   copy_loose_edge_hint(*mesh_src, *mesh_dst);
   copy_overlapping_hint(*mesh_src, *mesh_dst);
 
+  /* Modifiers copy custom data verbatim. When materializing evaluated geometry, generated
+   * elements from modifiers like Mirror can inherit source topology GUIDs, so re-key duplicates
+   * after the final topology is in the destination mesh. */
+  mesh_ensure_topology_guids(*mesh_dst);
+
   BKE_id_free(nullptr, mesh_src);
 }
 

@@ -13,6 +13,7 @@
 #include "MEM_guardedalloc.h"
 
 #include "DNA_userdef_types.h"
+#include "DNA_mesh_types.h"
 
 #include "BLI_utildefines.h"
 
@@ -22,6 +23,8 @@
 #include "BKE_context.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
+#include "BKE_main.hh"
+#include "BKE_mesh.hh"
 
 #include "DEG_depsgraph_build.hh"
 
@@ -72,6 +75,12 @@ static void copybuffer_append(BlendfileLinkAppendContext *lapp_context,
 
   /* Append, rather than linking */
   BKE_blendfile_append(lapp_context, reports);
+
+  LISTBASE_FOREACH (Mesh *, mesh, &bmain->meshes) {
+    if ((mesh->id.tag & LIB_TAG_PRE_EXISTING) == 0) {
+      blender::bke::mesh_regenerate_topology_guids(*mesh);
+    }
+  }
 
   /* This must be unset, otherwise these object won't link into other scenes from this blend
    * file. */

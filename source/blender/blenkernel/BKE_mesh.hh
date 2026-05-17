@@ -337,6 +337,14 @@ void mesh_ensure_required_data_layers(Mesh &mesh);
  */
 void mesh_ensure_topology_guids(Mesh &mesh);
 
+/**
+ * Regenerate all persistent GUID string attributes on mesh vertices, edges, and faces.
+ *
+ * Use this only when creating a semantically independent mesh copy. Regular topology updates
+ * should call #mesh_ensure_topology_guids instead so existing element identity is preserved.
+ */
+void mesh_regenerate_topology_guids(Mesh &mesh);
+
 /** Set mesh vertex normals to known-correct values, avoiding future lazy computation. */
 void mesh_vert_normals_assign(Mesh &mesh, Span<float3> vert_normals);
 

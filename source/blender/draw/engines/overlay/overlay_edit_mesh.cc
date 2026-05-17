@@ -17,14 +17,237 @@
 #include "BKE_mesh_types.hh"
 #include "BKE_object.hh"
 
+#include "BLI_vector.hh"
+
 #include "draw_cache_impl.hh"
 #include "draw_manager_text.hh"
+
+#include "GPU_immediate.hh"
+#include "GPU_matrix.hh"
+#include "GPU_state.hh"
 
 #include "overlay_private.hh"
 
 #define OVERLAY_EDIT_TEXT \
   (V3D_OVERLAY_EDIT_EDGE_LEN | V3D_OVERLAY_EDIT_FACE_AREA | V3D_OVERLAY_EDIT_FACE_ANG | \
    V3D_OVERLAY_EDIT_EDGE_ANG | V3D_OVERLAY_EDIT_INDICES)
+
+static constexpr const char *BEAMNG_PROXY_NODE_ATTR = "beamng_node_is_proxy";
+static constexpr const char *BEAMNG_EDGE_SEMANTIC_ATTR = "beamng_edge_semantic_type";
+static constexpr const char *BEAMNG_FACE_SEMANTIC_ATTR = "beamng_face_semantic_type";
+
+enum {
+  BEAMNG_EDGE_SEMANTIC_BEAM = 1,
+  BEAMNG_EDGE_SEMANTIC_TRIANGLE_BOUNDARY = 2,
+  BEAMNG_EDGE_SEMANTIC_RELATIONSHIP = 3,
+};
+
+static blender::Vector<Object *> g_beamng_semantic_overlay_objects;
+
+static int beamng_int_attr_offset(const CustomData *data,
+                                  const char *name,
+                                  eCustomDataType *r_type)
+{
+  const eCustomDataType types[] = {CD_PROP_BOOL, CD_PROP_INT32, CD_PROP_INT8};
+  for (const eCustomDataType type : types) {
+    const int offset = CustomData_get_offset_named(data, type, name);
+    if (offset != -1) {
+      *r_type = type;
+      return offset;
+    }
+  }
+  *r_type = CD_PROP_INT32;
+  return -1;
+}
+
+template<typename BMElement>
+static int beamng_int_attr_value(const BMElement *element,
+                                 const int offset,
+                                 const eCustomDataType type,
+                                 const int fallback)
+{
+  if (offset == -1) {
+    return fallback;
+  }
+  const void *value = BM_ELEM_CD_GET_VOID_P(element, offset);
+  if (value == nullptr) {
+    return fallback;
+  }
+  if (type == CD_PROP_BOOL) {
+    return *static_cast<const bool *>(value) ? 1 : 0;
+  }
+  if (type == CD_PROP_INT8) {
+    return int(*static_cast<const int8_t *>(value));
+  }
+  return *static_cast<const int *>(value);
+}
+
+static bool beamng_edit_mesh_has_semantic_attrs(BMesh *bm)
+{
+  eCustomDataType type;
+  return beamng_int_attr_offset(&bm->vdata, BEAMNG_PROXY_NODE_ATTR, &type) != -1 ||
+         beamng_int_attr_offset(&bm->edata, BEAMNG_EDGE_SEMANTIC_ATTR, &type) != -1 ||
+         beamng_int_attr_offset(&bm->pdata, BEAMNG_FACE_SEMANTIC_ATTR, &type) != -1;
+}
+
+static void beamng_overlay_draw_edges(BMesh *bm,
+                                      const int edge_offset,
+                                      const eCustomDataType edge_type,
+                                      const int semantic_code,
+                                      const float color[4],
+                                      const uint pos)
+{
+  int edge_count = 0;
+  BMIter iter;
+  BMEdge *edge;
+  BM_ITER_MESH (edge, &iter, bm, BM_EDGES_OF_MESH) {
+    if (beamng_int_attr_value(edge, edge_offset, edge_type, BEAMNG_EDGE_SEMANTIC_RELATIONSHIP) ==
+        semantic_code)
+    {
+      edge_count++;
+    }
+  }
+  if (edge_count == 0) {
+    return;
+  }
+  immUniformColor4fv(color);
+  immBegin(GPU_PRIM_LINES, edge_count * 2);
+  BM_ITER_MESH (edge, &iter, bm, BM_EDGES_OF_MESH) {
+    if (beamng_int_attr_value(edge, edge_offset, edge_type, BEAMNG_EDGE_SEMANTIC_RELATIONSHIP) !=
+        semantic_code)
+    {
+      continue;
+    }
+    immVertex3fv(pos, edge->v1->co);
+    immVertex3fv(pos, edge->v2->co);
+  }
+  immEnd();
+}
+
+static void beamng_overlay_draw_faces(BMesh *bm,
+                                      const int face_offset,
+                                      const eCustomDataType face_type,
+                                      const uint pos)
+{
+  if (face_offset == -1) {
+    return;
+  }
+  int tri_count = 0;
+  BMIter iter;
+  BMFace *face;
+  BM_ITER_MESH (face, &iter, bm, BM_FACES_OF_MESH) {
+    if (face->len == 3 && beamng_int_attr_value(face, face_offset, face_type, 0) == 1) {
+      tri_count++;
+    }
+  }
+  if (tri_count == 0) {
+    return;
+  }
+  const float color[4] = {0.05f, 0.75f, 1.0f, 0.16f};
+  immUniformColor4fv(color);
+  immBegin(GPU_PRIM_TRIS, tri_count * 3);
+  BM_ITER_MESH (face, &iter, bm, BM_FACES_OF_MESH) {
+    if (face->len != 3 || beamng_int_attr_value(face, face_offset, face_type, 0) != 1) {
+      continue;
+    }
+    BMLoop *loop = BM_FACE_FIRST_LOOP(face);
+    immVertex3fv(pos, loop->v->co);
+    immVertex3fv(pos, loop->next->v->co);
+    immVertex3fv(pos, loop->next->next->v->co);
+  }
+  immEnd();
+}
+
+static void beamng_overlay_draw_points(BMesh *bm,
+                                       const int proxy_offset,
+                                       const eCustomDataType proxy_type,
+                                       const bool proxy_points,
+                                       const float color[4],
+                                       const uint pos)
+{
+  int point_count = 0;
+  BMIter iter;
+  BMVert *vert;
+  BM_ITER_MESH (vert, &iter, bm, BM_VERTS_OF_MESH) {
+    const bool is_proxy = beamng_int_attr_value(vert, proxy_offset, proxy_type, 0) != 0;
+    if (is_proxy == proxy_points) {
+      point_count++;
+    }
+  }
+  if (point_count == 0) {
+    return;
+  }
+  immUniform4fv("color", color);
+  immBegin(GPU_PRIM_POINTS, point_count);
+  BM_ITER_MESH (vert, &iter, bm, BM_VERTS_OF_MESH) {
+    const bool is_proxy = beamng_int_attr_value(vert, proxy_offset, proxy_type, 0) != 0;
+    if (is_proxy == proxy_points) {
+      immVertex3fv(pos, vert->co);
+    }
+  }
+  immEnd();
+}
+
+static void beamng_overlay_draw_semantic_edit_mesh(Object *ob)
+{
+  Mesh &mesh = *static_cast<Mesh *>(ob->data);
+  BMEditMesh *em = mesh.runtime->edit_mesh.get();
+  if (em == nullptr || em->bm == nullptr || !beamng_edit_mesh_has_semantic_attrs(em->bm)) {
+    return;
+  }
+
+  eCustomDataType proxy_type, edge_type, face_type;
+  const int proxy_offset = beamng_int_attr_offset(&em->bm->vdata, BEAMNG_PROXY_NODE_ATTR, &proxy_type);
+  const int edge_offset = beamng_int_attr_offset(
+      &em->bm->edata, BEAMNG_EDGE_SEMANTIC_ATTR, &edge_type);
+  const int face_offset = beamng_int_attr_offset(
+      &em->bm->pdata, BEAMNG_FACE_SEMANTIC_ATTR, &face_type);
+
+  GPU_blend(GPU_BLEND_ALPHA);
+  GPU_depth_test(GPU_DEPTH_LESS_EQUAL);
+  GPU_depth_mask(false);
+  GPU_matrix_push();
+  GPU_matrix_mul(ob->object_to_world().ptr());
+
+  GPU_line_width(2.0f);
+  GPUVertFormat *format = immVertexFormat();
+  uint pos = GPU_vertformat_attr_add(format, "pos", GPU_COMP_F32, 3, GPU_FETCH_FLOAT);
+  immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+
+  beamng_overlay_draw_faces(em->bm, face_offset, face_type, pos);
+  if (edge_offset != -1) {
+    const float relation_color[4] = {0.55f, 0.55f, 0.55f, 0.85f};
+    const float boundary_color[4] = {1.0f, 0.82f, 0.12f, 0.95f};
+    const float beam_color[4] = {0.1f, 0.95f, 0.32f, 1.0f};
+    beamng_overlay_draw_edges(
+        em->bm, edge_offset, edge_type, BEAMNG_EDGE_SEMANTIC_RELATIONSHIP, relation_color, pos);
+    beamng_overlay_draw_edges(em->bm,
+                              edge_offset,
+                              edge_type,
+                              BEAMNG_EDGE_SEMANTIC_TRIANGLE_BOUNDARY,
+                              boundary_color,
+                              pos);
+    beamng_overlay_draw_edges(
+        em->bm, edge_offset, edge_type, BEAMNG_EDGE_SEMANTIC_BEAM, beam_color, pos);
+  }
+  immUnbindProgram();
+
+  format = immVertexFormat();
+  pos = GPU_vertformat_attr_add(format, "pos", GPU_COMP_F32, 3, GPU_FETCH_FLOAT);
+  immBindBuiltinProgram(GPU_SHADER_3D_POINT_UNIFORM_SIZE_UNIFORM_COLOR_AA);
+  immUniform1f("size", 6.5f);
+  const float owned_color[4] = {0.15f, 0.55f, 1.0f, 1.0f};
+  beamng_overlay_draw_points(em->bm, proxy_offset, proxy_type, false, owned_color, pos);
+  immUniform1f("size", 8.0f);
+  const float proxy_color[4] = {1.0f, 0.62f, 0.05f, 1.0f};
+  beamng_overlay_draw_points(em->bm, proxy_offset, proxy_type, true, proxy_color, pos);
+  immUnbindProgram();
+
+  GPU_matrix_pop();
+  GPU_depth_mask(true);
+  GPU_line_width(1.0f);
+  GPU_blend(GPU_BLEND_NONE);
+}
 
 void OVERLAY_edit_mesh_init(OVERLAY_Data *vedata)
 {
@@ -44,6 +267,7 @@ void OVERLAY_edit_mesh_init(OVERLAY_Data *vedata)
 void OVERLAY_edit_mesh_cache_init(OVERLAY_Data *vedata)
 {
   using namespace blender::draw;
+  g_beamng_semantic_overlay_objects.clear();
   OVERLAY_TextureList *txl = vedata->txl;
   OVERLAY_PassList *psl = vedata->psl;
   OVERLAY_PrivateData *pd = vedata->stl->pd;
@@ -328,6 +552,15 @@ void OVERLAY_edit_mesh_cache_populate(OVERLAY_Data *vedata, Object *ob)
     overlay_edit_mesh_add_ob_to_pass(pd, ob, do_in_front);
   }
 
+  Mesh &mesh = *static_cast<Mesh *>(ob->data);
+  BMEditMesh *em = mesh.runtime->edit_mesh.get();
+  const DRWContextState *draw_ctx = DRW_context_state_get();
+  if (ob == draw_ctx->obact && em != nullptr && em->bm != nullptr &&
+      beamng_edit_mesh_has_semantic_attrs(em->bm))
+  {
+    g_beamng_semantic_overlay_objects.append(ob);
+  }
+
   if (DRW_state_show_text() && (pd->edit_mesh.flag & OVERLAY_EDIT_TEXT)) {
     const DRWContextState *draw_ctx = DRW_context_state_get();
     DRW_text_edit_mesh_measure_stats(draw_ctx->region, draw_ctx->v3d, ob, &draw_ctx->scene->unit);
@@ -401,5 +634,11 @@ void OVERLAY_edit_mesh_draw(OVERLAY_Data *vedata)
     }
 
     overlay_edit_mesh_draw_components(psl, pd, true);
+  }
+
+  for (Object *ob : g_beamng_semantic_overlay_objects) {
+    if (ob != nullptr) {
+      beamng_overlay_draw_semantic_edit_mesh(ob);
+    }
   }
 }
