@@ -188,6 +188,45 @@ static void beamng_overlay_draw_points(BMesh *bm,
   immEnd();
 }
 
+static void beamng_overlay_draw_proxy_crosses(BMesh *bm,
+                                              const int proxy_offset,
+                                              const eCustomDataType proxy_type,
+                                              const float color[4],
+                                              const uint pos)
+{
+  if (proxy_offset == -1) {
+    return;
+  }
+
+  int proxy_count = 0;
+  BMIter iter;
+  BMVert *vert;
+  BM_ITER_MESH (vert, &iter, bm, BM_VERTS_OF_MESH) {
+    if (beamng_int_attr_value(vert, proxy_offset, proxy_type, 0) != 0) {
+      proxy_count++;
+    }
+  }
+  if (proxy_count == 0) {
+    return;
+  }
+
+  const float size = 0.035f;
+  immUniformColor4fv(color);
+  immBegin(GPU_PRIM_LINES, proxy_count * 6);
+  BM_ITER_MESH (vert, &iter, bm, BM_VERTS_OF_MESH) {
+    if (beamng_int_attr_value(vert, proxy_offset, proxy_type, 0) == 0) {
+      continue;
+    }
+    immVertex3f(pos, vert->co[0] - size, vert->co[1], vert->co[2]);
+    immVertex3f(pos, vert->co[0] + size, vert->co[1], vert->co[2]);
+    immVertex3f(pos, vert->co[0], vert->co[1] - size, vert->co[2]);
+    immVertex3f(pos, vert->co[0], vert->co[1] + size, vert->co[2]);
+    immVertex3f(pos, vert->co[0], vert->co[1], vert->co[2] - size);
+    immVertex3f(pos, vert->co[0], vert->co[1], vert->co[2] + size);
+  }
+  immEnd();
+}
+
 static void beamng_overlay_draw_semantic_edit_mesh(Object *ob)
 {
   Mesh &mesh = *static_cast<Mesh *>(ob->data);
@@ -241,6 +280,13 @@ static void beamng_overlay_draw_semantic_edit_mesh(Object *ob)
   immUniform1f("size", 8.0f);
   const float proxy_color[4] = {1.0f, 0.62f, 0.05f, 1.0f};
   beamng_overlay_draw_points(em->bm, proxy_offset, proxy_type, true, proxy_color, pos);
+  immUnbindProgram();
+
+  format = immVertexFormat();
+  pos = GPU_vertformat_attr_add(format, "pos", GPU_COMP_F32, 3, GPU_FETCH_FLOAT);
+  immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+  GPU_line_width(2.0f);
+  beamng_overlay_draw_proxy_crosses(em->bm, proxy_offset, proxy_type, proxy_color, pos);
   immUnbindProgram();
 
   GPU_matrix_pop();
@@ -554,9 +600,7 @@ void OVERLAY_edit_mesh_cache_populate(OVERLAY_Data *vedata, Object *ob)
 
   Mesh &mesh = *static_cast<Mesh *>(ob->data);
   BMEditMesh *em = mesh.runtime->edit_mesh.get();
-  const DRWContextState *draw_ctx = DRW_context_state_get();
-  if (ob == draw_ctx->obact && em != nullptr && em->bm != nullptr &&
-      beamng_edit_mesh_has_semantic_attrs(em->bm))
+  if (em != nullptr && em->bm != nullptr && beamng_edit_mesh_has_semantic_attrs(em->bm))
   {
     g_beamng_semantic_overlay_objects.append(ob);
   }
